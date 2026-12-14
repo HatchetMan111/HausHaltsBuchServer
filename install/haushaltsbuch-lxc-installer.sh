@@ -59,10 +59,10 @@ ASSUME_YES=0
 FLAGS_GIVEN=0
 
 if [ -t 1 ]; then
-  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'
   C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_BLUE=$'\033[34m'
 else
-  C_RESET=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""
+  C_RESET=""; C_BOLD=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""
 fi
 info(){ printf '%s[i]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
 ok(){ printf '%s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
@@ -80,7 +80,7 @@ ROOT_PW_SET=0
 cleanup_host(){
   local rc=$? self="${0:-haushaltsbuch-lxc-installer.sh}"
   case "$self" in -*) self="haushaltsbuch-lxc-installer.sh" ;; esac
-  [ -n "${INNER_TMP:-}" ] && rm -f "$INNER_TMP" 2>/dev/null || true
+  if [ -n "${INNER_TMP:-}" ]; then rm -f "$INNER_TMP" 2>/dev/null || true; fi
   if [ "$rc" -ne 0 ] && [ -n "${CREATED_CT_ID:-}" ]; then
     err "Container $CREATED_CT_ID wurde angelegt, aber das Setup ist nicht fertig (Exit $rc)."
     err "Resume (idempotent, DB bleibt erhalten): bash $self --update --id $CREATED_CT_ID"
@@ -89,8 +89,10 @@ cleanup_host(){
   exit "$rc"
 }
 trap cleanup_host EXIT
+exec 9>/var/lock/haushaltsbuch-installer.lock
+flock -n 9 || die "Ein anderer haushaltsbuch-Installer laeuft bereits (Lock /var/lock/haushaltsbuch-installer.lock)."
 
-is_tty(){ [ -t 0 ] || [ -r /dev/tty ]; }
+is_tty(){ [ -t 0 ] || { [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; }; }
 interactive(){ [ "$ASSUME_YES" -eq 0 ] && is_tty; }
 
 # Interaktive Abfrage mit Default; liest von /dev/tty (funktioniert auch,
@@ -145,6 +147,12 @@ v_cidr(){
   v_ip "$ip" && [ "$pre" -le 32 ]
 }
 v_bridge(){ [ -n "${1:-}" ] && ip link show "$1" >/dev/null 2>&1; }
+v_nameserver(){ # leer oder Liste gueltiger IPs (Komma-/Leerzeichen-getrennt)
+  local ns
+  [ -z "${1:-}" ] && return 0
+  for ns in $(printf '%s' "$1" | tr ',' '\n' | tr ' ' '\n' | grep -v '^$'); do v_ip "$ns" || return 1; done
+  return 0
+}
 v_storage_exists(){ pvesm status 2>/dev/null | awk -v s="$1" 'NR>1 && $1==s && $3=="active"{f=1} END{exit !f}'; }
 
 usage(){
@@ -201,9 +209,11 @@ v_memory "$MEMORY"     || die "Ungueltiges --memory ($MEMORY): 512-1048576 MB er
 v_disk "$DISK"         || die "Ungueltiges --disk ($DISK): 5-2000 GB erwartet."
 v_hostname "$CT_HOSTNAME" || die "Ungueltiger Hostname: $CT_HOSTNAME"
 [ -n "$FORCE_ID" ] && { v_id "$FORCE_ID" || die "Ungueltige --id: $FORCE_ID (100-999999999)"; }
+v_nameserver "$NAMESERVER" || die "Ungueltige --nameserver '$NAMESERVER' (Form: 1.1.1.1[,8.8.8.8])."
+NAMESERVER="$(printf '%s' "$NAMESERVER" | tr ' ' ',' | sed 's/,\+/,/g; s/^,//; s/,$//')"
 if [ "$NET_MODE" = static ]; then
   v_cidr "$STATIC_IP" || die "Ungueltige --static-ip '$STATIC_IP' (Form: 192.168.1.50/24)."
-  v_ip "$GATEWAY"     || die "Fuer statische IP ist --gateway <IP> erforderlich."
+  if ! v_ip "$GATEWAY"; then interactive || die "Fuer statische IP ist --gateway <IP> erforderlich (oder interaktiv angeben)."; fi
   [ "${STATIC_IP%%/*}" != "$GATEWAY" ] || die "Gateway darf nicht gleich der CT-IP sein."
 fi
 
@@ -244,23 +254,22 @@ resolve_app_ref(){
 }
 
 find_existing_ct(){
-  local id name rest
+  local id name
   if [ -n "$FORCE_ID" ] && pct status "$FORCE_ID" >/dev/null 2>&1; then echo "$FORCE_ID"; return 0; fi
-  while read -r id rest; do
-    [ "$id" = "VMID" ] && continue
-    name="$(awk '{print $NF}' <<<"$rest")"
+  for id in $(pct list 2>/dev/null | awk 'NR>1{print $1}'); do
+    name="$(pct config "$id" 2>/dev/null | awk -F':[[:space:]]' '/^hostname:/{print $2; exit}')"
     if [ "$name" = "$CT_HOSTNAME" ] || [ "$name" = "$APP_ID" ]; then echo "$id"; return 0; fi
-  done < <(pct list 2>/dev/null)
+  done
   return 1
 }
 
 ensure_running(){
-  local id="$1" st i
+  local id="$1" st
   st="$(pct status "$id" 2>/dev/null | awk '{print $2}')"
   [ "$st" = "running" ] && return 0
   info "Container $id ist '$st' – starte ..."
   pct start "$id" >/dev/null 2>&1 || true
-  for i in $(seq 1 60); do
+  for _try in $(seq 1 60); do
     sleep 1
     [ "$(pct status "$id" 2>/dev/null | awk '{print $2}')" = "running" ] && { ok "Container $id laeuft."; return 0; }
   done
@@ -272,12 +281,12 @@ ct_ip(){
 
 verify_ct(){
   local id="$1" ip="$2" rc=0 code
-  pct exec "$id" -- systemctl is-active --quiet haushaltsbuch && ok "haushaltsbuch.service aktiv" || { err "haushaltsbuch.service NICHT aktiv"; rc=1; }
-  pct exec "$id" -- systemctl is-active --quiet nginx && ok "nginx aktiv" || { err "nginx NICHT aktiv"; rc=1; }
+  if pct exec "$id" -- systemctl is-active --quiet haushaltsbuch; then ok "haushaltsbuch.service aktiv"; else err "haushaltsbuch.service NICHT aktiv"; rc=1; fi
+  if pct exec "$id" -- systemctl is-active --quiet nginx; then ok "nginx aktiv"; else err "nginx NICHT aktiv"; rc=1; fi
   code="$(pct exec "$id" -- curl -sL -o /dev/null -w '%{http_code}' "http://127.0.0.1:$WEB_PORT/" 2>/dev/null || true)"
-  [ "$code" = "200" ] && ok "Web-UI HTTP 200" || { err "Web-UI antwortet '$code' (erwartet 200)"; rc=1; }
+  if [ "$code" = "200" ]; then ok "Web-UI HTTP 200"; else err "Web-UI antwortet '$code' (erwartet 200)"; rc=1; fi
   code="$(pct exec "$id" -- curl -sL -o /dev/null -w '%{http_code}' "http://127.0.0.1:$WEB_PORT/api/health" 2>/dev/null || true)"
-  [ "$code" = "200" ] && ok "API /api/health HTTP 200" || { err "API antwortet '$code'"; rc=1; }
+  if [ "$code" = "200" ]; then ok "API /api/health HTTP 200"; else err "API antwortet '$code'"; rc=1; fi
   return "$rc"
 }
 
@@ -346,7 +355,7 @@ if ! command -v node >/dev/null 2>&1 || [ "$(node -v 2>/dev/null | cut -c2- | cu
   echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
     > /etc/apt/sources.list.d/nodesource.list
   apt-get update -qq
-  apt-get install -y -qq nodejs >/dev/null
+  apt-get install -y nodejs
   ok "Node.js $(node -v)"
 else
   ok "Node.js $(node -v) vorhanden."
@@ -377,8 +386,8 @@ cp -a "$SRC/deploy" "$APP_DIR/deploy" 2>/dev/null || true
 
 info "Python-venv + Abhaengigkeiten ..."
 [ -d "$APP_DIR/venv" ] || python3 -m venv "$APP_DIR/venv"
-"$APP_DIR/venv/bin/pip" install --quiet --upgrade pip
-"$APP_DIR/venv/bin/pip" install --quiet -r "$APP_DIR/backend/requirements.txt"
+"$APP_DIR/venv/bin/pip" install --upgrade pip
+"$APP_DIR/venv/bin/pip" install -r "$APP_DIR/backend/requirements.txt"
 
 info "React-Frontend bauen (vite) ..."
 cd "$APP_DIR/frontend"
@@ -470,11 +479,11 @@ printf '%s\n' "$APP_REF" > "$APP_DIR/.installed-ref"
 
 info "Warte auf API (127.0.0.1:$APP_PORT/api/health) ..."
 okflag=0
-for i in $(seq 1 30); do
+for _try in $(seq 1 90); do
   if curl -fsS "http://127.0.0.1:$APP_PORT/api/health" >/dev/null 2>&1; then ok "API antwortet."; okflag=1; break; fi
   sleep 1
 done
-[ "$okflag" = 1 ] || { err "API antwortet nach 30s nicht."; journalctl -u haushaltsbuch -n 40 --no-pager >&2 || true; exit 1; }
+[ "$okflag" = 1 ] || { err "API antwortet nach 90s nicht."; journalctl -u haushaltsbuch -n 40 --no-pager >&2 || true; exit 1; }
 ok "Inner-Setup abgeschlossen (Ref $APP_REF)."
 INNER_EOF
 }
@@ -516,7 +525,7 @@ run_update(){
   info "Version im CT: $oldref  ->  Upstream aktuell: $newref"
   if ! pct exec "$found" -- getent hosts raw.githubusercontent.com >/dev/null 2>&1; then
     warn "DNS im CT defekt – Fallback-Nameserver schreiben ..."
-    pct exec "$found" -- bash -c 'printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf' || true
+    pct set "$found" --nameserver 1.1.1.1,8.8.8.8 || warn "pct set --nameserver fehlgeschlagen - DNS im CT manuell pruefen." 
   fi
   inner="$(mktemp)"; chmod +x "$inner"; INNER_TMP="$inner"
   write_inner_script "$inner"
@@ -562,9 +571,14 @@ run_install(){
   local hmem; hmem=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null || echo 2097152) / 1024 ))
   [ "$MEMORY" -gt "$hmem" ] && warn "RAM ($MEMORY MB) > Host-RAM ($hmem MB)."
   local sfree; sfree="$(pvesm status 2>/dev/null | awk -v s="$STORAGE" '$1==s{print $6/1024/1024; exit}')"
-  [ -n "$sfree" ] && awk -v d="$DISK" -v f="$sfree" 'BEGIN{exit !(d<f)}' || warn "Disk ($DISK GB) evtl. groesser als freier Storage-Platz (${sfree:-?} GB) – bitte pruefen."
+  if [ -z "$sfree" ]; then
+    warn "Freien Storage-Platz fuer $STORAGE nicht ermittelt - bitte pruefen, ob ${DISK} GB passen."
+  elif ! awk -v d="$DISK" -v f="$sfree" 'BEGIN{exit !(d<f)}'; then
+    warn "Disk ($DISK GB) evtl. groesser als freier Storage-Platz (${sfree} GB) – bitte pruefen."
+  fi
 
-  ask_yesno UNPRIVILEGED "Unprivilegierter Container? (empfohlen)" "j"
+  local def_priv="j"; [ "$UNPRIVILEGED" != "1" ] && def_priv="n"
+  ask_yesno UNPRIVILEGED "Unprivilegierter Container? (empfohlen)" "$def_priv"
   if [ "$UNPRIVILEGED" -eq 0 ]; then
     warn "PRIVILEGED gewaehlt: CT-root = Host-root (UID 0). Haushaltsbuch braucht KEINE Privilegien (kein FUSE/TUN/Kernel-Modul). Nur fortfahren, wenn du einen konkreten Grund hast."
     if interactive; then
@@ -579,13 +593,18 @@ run_install(){
   ask_yesno use_static "Statische IP statt DHCP?" "n"
   if [ "$use_static" -eq 1 ]; then
     NET_MODE="static"
-    ask STATIC_IP "Statische IP mit Prefix (CIDR)" "192.168.1.50/24" v_cidr
-    ask GATEWAY "Gateway (IP)" "192.168.1.1" v_ip
+    local def_gw def_ip binfo
+    def_gw="${GATEWAY:-$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')}"
+    binfo="$(ip -4 -o addr show dev "$BRIDGE" 2>/dev/null | awk '{split($4,a,"/"); print a[1]"/"a[2]; exit}')"
+    def_ip=""
+    [ -n "$binfo" ] && def_ip="$(printf '%s' "$binfo" | awk -F'[/.]' '{print $1"."$2"."$3".50/"$5}')"
+    ask STATIC_IP "Statische IP mit Prefix (CIDR)" "${STATIC_IP:-$def_ip}" v_cidr
+    ask GATEWAY "Gateway (IP)" "$def_gw" v_ip
     [ "${STATIC_IP%%/*}" != "$GATEWAY" ] || die "Gateway == CT-IP – bitte korrigieren."
-    ask NAMESERVER "DNS-Nameserver (leer = Gateway/DHCP)" "$GATEWAY"
+    ask NAMESERVER "DNS-Nameserver (leer = Gateway/DHCP)" "$GATEWAY" v_nameserver
   else
     NET_MODE="dhcp"; STATIC_IP=""; GATEWAY=""
-    ask NAMESERVER "DNS-Nameserver fuer den CT (leer = DHCP-Standard)" ""
+    ask NAMESERVER "DNS-Nameserver fuer den CT (leer = DHCP-Standard)" "" v_nameserver
   fi
 
   if [ -z "$CT_PASSWORD" ] && interactive; then
@@ -616,8 +635,8 @@ EOF
 
   # ---- Template (arch-passend, neueste Debian-13/12-standard) ----
   arch="$(host_arch)"
-  tstorage="$(awk '/^[^ \t]/{s=$1; sub(/:$/,"",s)} /content:/ && /vztmpl/{print s; exit}' /etc/pve/storage.cfg 2>/dev/null || true)"
-  [ -n "$tstorage" ] || tstorage="local"
+  tstorage="$(pvesm status --content vztmpl 2>/dev/null | awk 'NR>1 && $3=="active"{print $1; exit}')"
+  [ -n "$tstorage" ] || die "Kein aktiver Storage mit Inhalt 'vztmpl' gefunden (pvesm status --content vztmpl pruefen)."
   info "Aktualisiere Template-Index (pveam update) ..."
   pveam update >/dev/null 2>&1 || warn "pveam update fehlgeschlagen – verwende vorhandene Liste."
   avail="$(pveam available 2>/dev/null | grep -oE "debian-[0-9]+-standard_[^_[:space:]]+_${arch}\\.tar\\.zst" | sort -rV | head -n1 || true)"
@@ -630,11 +649,7 @@ EOF
     if pveam download "$tstorage" "$avail" >/dev/null 2>&1; then
       ok "Template geladen."
     else
-      warn "pveam download fehlgeschlagen – Fallback: offizielles Proxmox-CDN (download.proxmox.com)."
-      mkdir -p /var/lib/vz/template/cache
-      curl -fsSL --retry 3 "https://download.proxmox.com/images/system/$avail" -o "/var/lib/vz/template/cache/$avail" \
-        || die "Template-Download fehlgeschlagen ($avail)."
-      tstorage="local"
+      die "pveam download fehlgeschlagen. Template manuell laden: pveam download $tstorage $avail (Storage-Pfad/Platz pruefen) - kein unverifizierter Direkt-Download per curl."
     fi
   fi
   template="${tstorage}:vztmpl/${avail}"
@@ -660,8 +675,8 @@ EOF
   CREATED_CT_ID="$FORCE_ID"
 
   # pct create --start meldet Erfolg auch bei Spawn-Fehler -> aktiv verifizieren
-  local i st=""
-  for i in $(seq 1 30); do
+  local st=""
+  for _try in $(seq 1 30); do
     sleep 1
     st="$(pct status "$FORCE_ID" 2>/dev/null | awk '{print $2}')"
     [ "$st" = "running" ] && break
@@ -676,7 +691,7 @@ EOF
     ok "CT-root-Passwort gesetzt (per chpasswd, kein CLI-Argument)."
   fi
 
-  for i in $(seq 1 90); do
+  for _try in $(seq 1 90); do
     ip="$(ct_ip "$FORCE_ID")"
     [ -n "$ip" ] && break
     sleep 1
@@ -686,7 +701,7 @@ EOF
 
   if ! pct exec "$FORCE_ID" -- getent hosts raw.githubusercontent.com >/dev/null 2>&1; then
     warn "DNS im CT defekt – setze Fallback-Nameserver (1.1.1.1/8.8.8.8) ..."
-    pct exec "$FORCE_ID" -- bash -c 'printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf' || true
+    pct set "$FORCE_ID" --nameserver 1.1.1.1,8.8.8.8 || warn "pct set --nameserver fehlgeschlagen - DNS im CT manuell pruefen." 
   fi
 
   inner="$(mktemp)"; chmod +x "$inner"; INNER_TMP="$inner"
