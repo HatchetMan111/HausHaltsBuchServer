@@ -1,3 +1,8 @@
+# Referenzkopie der systemd-Unit.
+# Quelle der Wahrheit ist das Inner-Setup in
+# install/haushaltsbuch-lxc-installer.sh (write_inner_script) – diese Datei
+# wird NICHT direkt installiert, sie dient nur zur Ansicht/Pruefung.
+# (Frueher: dritte, abweichende Kopie mit User=root – kanonisiert.)
 [Unit]
 Description=Haushaltsbuch (FastAPI + React, lokal)
 After=network-online.target
@@ -5,7 +10,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+User=haushaltsbuch
 WorkingDirectory=/opt/haushaltsbuch/backend
 Environment=HAUSHALTSBUCH_APP_DIR=/opt/haushaltsbuch
 Environment=HAUSHALTSBUCH_DATA_DIR=/opt/haushaltsbuch/data
@@ -14,6 +19,8 @@ Environment=HAUSHALTSBUCH_PORT=8099
 ExecStart=/opt/haushaltsbuch/venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8099
 Restart=always
 RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
 StandardOutput=append:/var/log/haushaltsbuch.log
 StandardError=append:/var/log/haushaltsbuch.log
 

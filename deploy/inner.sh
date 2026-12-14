@@ -1,7 +1,7 @@
 #!/bin/bash
 # Inner-Setup-Skript: läuft IM LXC (als root).
 # Wird vom Host-Installer via `pct push` hochgeladen und mit `pct exec` ausgeführt.
-# Erwartet Umgebungsvariablen: PORT, APP_DIR, REPO_URL, BRANCH
+# Erwartet Umgebungsvariablen: PORT, APP_DIR, REPO_URL, BRANCH, optional APP_REF (SHA/Tag; sonst API-Aufloesung, kein Branch-Fallback)
 
 set -Eeuo pipefail
 
@@ -9,7 +9,8 @@ PORT="${PORT:-8098}"
 APP_DIR="${APP_DIR:-/opt/haushaltsbuch}"
 REPO_URL="${REPO_URL:-https://github.com/HatchetMan111/HausHaltsBuchServer}"
 BRANCH="${BRANCH:-main}"
-NODE_VERSION="${NODE_VERSION:-22.11.0}"
+APP_REF="${APP_REF:-}"
+APP_USER="haushaltsbuch"
 LOG=/var/log/haushaltsbuch.log
 
 c_info() { printf '\033[1;34s[i]\033[0m %s\n' "$*"; }
@@ -40,6 +41,14 @@ apt-get install -y -qq --no-install-recommends \
 
 c_ok "Basispakete installiert."
 
+# System-User fuer den Dienst (statt User=root im systemd-Unit)
+id -u "$APP_USER" >/dev/null 2>&1 || \
+  useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin "$APP_USER"
+mkdir -p "$APP_DIR/data/uploads" "$APP_DIR/data/backups"
+touch "$LOG"
+chown "$APP_USER:$APP_USER" "$LOG" 2>/dev/null || true
+chmod 0640 "$LOG" 2>/dev/null || true
+
 # ---------------------------------------------------------------- Node.js
 # Robuster Weg: nodesource-Repo (statt offiziellem Binary-Download).
 # Grund: Der Binary-Download von nodejs.org scheitert im CT manchmal (curl/timeouts),
@@ -47,14 +56,20 @@ c_ok "Basispakete installiert."
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v 2>/dev/null | cut -c2- | cut -d. -f1)" -lt 20 ]; then
   c_info "Installiere Node.js 22 via nodesource-Repo ..."
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq >/dev/null 2>&1 || true
-  apt-get install -y -qq ca-certificates curl gnupg >/dev/null 2>&1 || true
+  apt-get update -qq || { c_err "apt-get update (vor NodeSource) fehlgeschlagen – Netz/Mirror pruefen."; exit 1; }
+  apt-get install -y -qq ca-certificates curl gnupg >/dev/null || { c_err "ca-certificates/curl/gnupg fehlen – Abbruch."; exit 1; }
   install -d -m 0755 /etc/apt/keyrings
   curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
-    | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg 2>/dev/null || true
+    | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    || { c_err "NodeSource-GPG-Key-Download fehlgeschlagen – Abbruch."; exit 1; }
+  [ -s /etc/apt/keyrings/nodesource.gpg ] || { c_err "NodeSource-Keyring leer – Abbruch."; exit 1; }
+  actual_fpr="$(gpg --show-keys --with-colons /etc/apt/keyrings/nodesource.gpg 2>/dev/null | awk -F: '$1=="fpr"{print $10; exit}')"
+  [ "$actual_fpr" = "6F71F525282841EEDAF851B42F59B5F99B1BE0B4" ] \
+    || { c_err "Unerwarteter NodeSource-Key-Fingerprint: ${actual_fpr:-<keiner>} (erwartet 6F71F525282841EEDAF851B42F59B5F99B1BE0B4) – Abbruch."; exit 1; }
+  c_ok "NodeSource-Key per Fingerprint verifiziert."
   echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
     > /etc/apt/sources.list.d/nodesource.list
-  apt-get update -qq >/dev/null 2>&1 || warn "nodesource apt update fehlgeschlagen"
+  apt-get update -qq || { c_err "apt-get update mit NodeSource-Repo fehlgeschlagen – Abbruch (kein stiller Weiterlauf)."; exit 1; }
   apt-get install -y -qq nodejs >/dev/null 2>&1 || {
     c_err "Node.js-Installation fehlgeschlagen."
     exit 1
@@ -65,15 +80,34 @@ else
 fi
 
 # ---------------------------------------------------------------- App-Code
-c_info "Lade App-Code von GitHub ($BRANCH) ..."
+# Version pinnen: APP_REF (SHA/Tag) vom Aufrufer, sonst Release-Tag bzw.
+# main-HEAD-SHA per API aufloesen – bewusst KEIN Branch-Fallback (Fix #4).
+if [ -z "$APP_REF" ]; then
+  APP_REF="$(curl -fsSL --max-time 20 https://api.github.com/repos/HatchetMan111/HausHaltsBuchServer/releases/latest 2>/dev/null \
+    | grep -o '"tag_name": *"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
+  [ -n "$APP_REF" ] || APP_REF="$(curl -fsSL --max-time 20 https://api.github.com/repos/HatchetMan111/HausHaltsBuchServer/commits/main 2>/dev/null \
+    | grep -o '"sha": *"[0-9a-f]\{40\}"' | head -n1 | grep -oE '[0-9a-f]{40}' || true)"
+  [ -n "$APP_REF" ] || { c_err "Konnte Upstream-Ref nicht aufloesen (GitHub-API nicht erreichbar/Rate-Limit) – Abbruch statt unpinned '$BRANCH'."; exit 1; }
+fi
+c_info "Lade App-Code von GitHub (Ref $APP_REF) ..."
 mkdir -p "$APP_DIR"
-TMP="$(mktemp -d)"
-curl -fsSL "${REPO_URL%.git}/archive/refs/heads/${BRANCH}.tar.gz" -o "$TMP/app.tar.gz"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+curl -fsSL --retry 3 "${REPO_URL%.git}/archive/$APP_REF.tar.gz" -o "$TMP/app.tar.gz"
+c_info "Tarball SHA256 (Ref $APP_REF): $(sha256sum "$TMP/app.tar.gz" | awk '{print $1}')"
 tar -xzf "$TMP/app.tar.gz" -C "$TMP"
 SRC="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -n1)"
 
+# DB-Backup VOR dem Codewechsel (SQLite-konsistent); Fehler = harter Abbruch
+if [ -f "$APP_DIR/data/haushaltsbuch.db" ]; then
+  mkdir -p "$APP_DIR/data/backups"
+  bk="$APP_DIR/data/backups/haushaltsbuch-$(date +%Y%m%d-%H%M%S).db"
+  sqlite3 "$APP_DIR/data/haushaltsbuch.db" ".backup $bk" || { c_err "DB-Backup nach $bk fehlgeschlagen – Abbruch vor dem Codewechsel."; exit 1; }
+  c_ok "DB-Backup: $bk"
+fi
+
 # Bestandsupdate: altes Verzeichnis als Rollback wegschieben
-if [ -d "$APP_DIR" ]; then
+# (Bedingung NICHT auf $APP_DIR selbst: das wurde oben angelegt und waere immer wahr)
+if [ -d "$APP_DIR/backend" ] || [ -d "$APP_DIR/frontend" ]; then
   c_info "Bestehende Installation gefunden – Update-Modus."
   rm -rf "$APP_DIR/app.old" 2>/dev/null || true
   mkdir -p "$APP_DIR/app.old"
@@ -90,7 +124,7 @@ c_ok "App-Code unter $APP_DIR."
 
 # ---------------------------------------------------------------- Python-Backend
 c_info "Erstelle Python-vEnv und installiere Abhängigkeiten ..."
-python3 -m venv "$APP_DIR/venv"
+[ -d "$APP_DIR/venv" ] || python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install --quiet --upgrade pip
 "$APP_DIR/venv/bin/pip" install --quiet -r "$APP_DIR/backend/requirements.txt"
 c_ok "Python-Abhängigkeiten installiert."
@@ -98,7 +132,10 @@ c_ok "Python-Abhängigkeiten installiert."
 # ---------------------------------------------------------------- React-Build
 c_info "Baue React-Frontend (vite) ..."
 cd "$APP_DIR/frontend"
-if [ ! -d node_modules ]; then
+# Immer frisch aus dem Lockfile bauen (kein stale node_modules bei Updates)
+if [ -f package-lock.json ]; then
+  npm ci --no-audit --no-fund --loglevel=error
+else
   npm install --no-audit --no-fund --loglevel=error
 fi
 npm run build
@@ -143,6 +180,8 @@ server {
 NGINXEOF
 ln -sf /etc/nginx/sites-available/haushaltsbuch /etc/nginx/sites-enabled/haushaltsbuch
 rm -f /etc/nginx/sites-enabled/default
+chown -R "$APP_USER:$APP_USER" "$APP_DIR/backend" "$APP_DIR/venv" "$APP_DIR/static" "$APP_DIR/data"
+chmod 0755 "$APP_DIR" "$APP_DIR/static"
 nginx -t
 systemctl enable nginx >/dev/null 2>&1 || true
 systemctl restart nginx
@@ -157,7 +196,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+User=${APP_USER}
 WorkingDirectory=${APP_DIR}/backend
 Environment=HAUSHALTSBUCH_APP_DIR=${APP_DIR}
 Environment=HAUSHALTSBUCH_DATA_DIR=${APP_DIR}/data
@@ -166,6 +205,8 @@ Environment=HAUSHALTSBUCH_PORT=8099
 ExecStart=${APP_DIR}/venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8099
 Restart=always
 RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
 StandardOutput=append:${LOG}
 StandardError=append:${LOG}
 
@@ -203,4 +244,5 @@ for i in $(seq 1 30); do
   [ "$i" -eq 30 ] && { c_err "API antwortet nicht nach 30s."; journalctl -u haushaltsbuch -n 40 --no-pager >&2; exit 1; }
 done
 
-c_ok "Inner-Setup abgeschlossen."
+printf '%s\n' "$APP_REF" > "$APP_DIR/.installed-ref"
+c_ok "Inner-Setup abgeschlossen (Ref $APP_REF)."

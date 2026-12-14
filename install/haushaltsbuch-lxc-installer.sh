@@ -71,6 +71,25 @@ err(){ printf '%s[X]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
 header(){ printf '\n%s%s%s\n' "$C_BOLD" "$*" "$C_RESET"; }
 die(){ err "$*"; exit 1; }
 
+# Host-Cleanup + Resume-Hinweis (Fix #1): Temp-Dateien entfernen; wenn nach
+# `pct create` etwas schiefgeht, dem Nutzer den idempotenten Resume-Weg nennen
+# statt ihn mit einem halbfertigen CT allein zu lassen.
+INNER_TMP=""
+CREATED_CT_ID=""
+ROOT_PW_SET=0
+cleanup_host(){
+  local rc=$? self="${0:-haushaltsbuch-lxc-installer.sh}"
+  case "$self" in -*) self="haushaltsbuch-lxc-installer.sh" ;; esac
+  [ -n "${INNER_TMP:-}" ] && rm -f "$INNER_TMP" 2>/dev/null || true
+  if [ "$rc" -ne 0 ] && [ -n "${CREATED_CT_ID:-}" ]; then
+    err "Container $CREATED_CT_ID wurde angelegt, aber das Setup ist nicht fertig (Exit $rc)."
+    err "Resume (idempotent, DB bleibt erhalten): bash $self --update --id $CREATED_CT_ID"
+    err "Diagnose: pct exec $CREATED_CT_ID -- journalctl -u haushaltsbuch -n 100 --no-pager"
+  fi
+  exit "$rc"
+}
+trap cleanup_host EXIT
+
 is_tty(){ [ -t 0 ] || [ -r /dev/tty ]; }
 interactive(){ [ "$ASSUME_YES" -eq 0 ] && is_tty; }
 
@@ -219,7 +238,9 @@ resolve_app_ref(){
   sha="$(curl -fsSL --max-time 20 "$REPO_API/commits/main" 2>/dev/null \
         | grep -o '"sha": *"[0-9a-f]\{40\}"' | head -n1 | grep -oE '[0-9a-f]{40}' || true)"
   [ -n "$sha" ] && { echo "$sha"; return 0; }
-  echo "main"
+  # Bewusst KEIN unpinned "main"-Fallback: ein bewegliches Ziel als root
+  # auszufuehren widerspricht dem Pinning (Fix #4). Lieber laut abbrechen.
+  die "Konnte die Upstream-Version nicht aufloesen (GitHub-API nicht erreichbar oder Rate-Limit). Bitte erneut versuchen."
 }
 
 find_existing_ct(){
@@ -297,6 +318,8 @@ id -u "$APP_USER" >/dev/null 2>&1 || \
   useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin "$APP_USER"
 mkdir -p "$APP_DIR/data/uploads" "$APP_DIR/data/backups"
 touch "$LOG"
+chown "$APP_USER:$APP_USER" "$LOG" 2>/dev/null || true
+chmod 0640 "$LOG" 2>/dev/null || true
 
 # Version: Release-Tag falls vorhanden, sonst main-HEAD-SHA (gepinnt)
 if [ -z "$APP_REF" ]; then
@@ -304,7 +327,7 @@ if [ -z "$APP_REF" ]; then
     | grep -o '"tag_name": *"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
   [ -n "$APP_REF" ] || APP_REF="$(curl -fsSL --max-time 20 https://api.github.com/repos/HatchetMan111/HausHaltsBuchServer/commits/main 2>/dev/null \
     | grep -o '"sha": *"[0-9a-f]\{40\}"' | head -n1 | grep -oE '[0-9a-f]{40}' || true)"
-  [ -n "$APP_REF" ] || APP_REF="$BRANCH"
+  [ -n "$APP_REF" ] || { err "Konnte Upstream-Ref nicht aufloesen (GitHub-API). Kein unpinned '$BRANCH'-Fallback – Abbruch."; exit 1; }
 fi
 info "Installiere/updatete auf Ref: $APP_REF (Quelle: $REPO_URL)"
 
@@ -313,7 +336,13 @@ if ! command -v node >/dev/null 2>&1 || [ "$(node -v 2>/dev/null | cut -c2- | cu
   info "Installiere Node.js 22 via NodeSource ..."
   install -d -m 0755 /etc/apt/keyrings
   curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
-    | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+    | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    || { err "NodeSource-GPG-Key-Download fehlgeschlagen – Abbruch."; exit 1; }
+  [ -s /etc/apt/keyrings/nodesource.gpg ] || { err "NodeSource-Keyring leer – Abbruch."; exit 1; }
+  actual_fpr="$(gpg --show-keys --with-colons /etc/apt/keyrings/nodesource.gpg 2>/dev/null | awk -F: '$1=="fpr"{print $10; exit}')"
+  [ "$actual_fpr" = "6F71F525282841EEDAF851B42F59B5F99B1BE0B4" ] \
+    || { err "Unerwarteter NodeSource-Key-Fingerprint: ${actual_fpr:-<keiner>} (erwartet 6F71F525282841EEDAF851B42F59B5F99B1BE0B4) – Abbruch."; exit 1; }
+  ok "NodeSource-Key per Fingerprint verifiziert."
   echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
     > /etc/apt/sources.list.d/nodesource.list
   apt-get update -qq
@@ -327,12 +356,14 @@ fi
 DB="$APP_DIR/data/haushaltsbuch.db"
 if [ -f "$DB" ]; then
   bk="$APP_DIR/data/backups/haushaltsbuch-$(date +%Y%m%d-%H%M%S).db"
-  sqlite3 "$DB" ".backup $bk" && ok "DB-Backup: $bk"
+  sqlite3 "$DB" ".backup $bk" || { err "DB-Backup nach $bk fehlgeschlagen – Abbruch vor dem Codewechsel."; exit 1; }
+  ok "DB-Backup: $bk"
 fi
 
 # App-Code (Tarball zum gepinnten Ref), alter Code als app.old behalten
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 curl -fsSL --retry 3 "${REPO_URL%.git}/archive/$APP_REF.tar.gz" -o "$TMP/app.tar.gz"
+info "Tarball SHA256 (Ref $APP_REF): $(sha256sum "$TMP/app.tar.gz" | awk '{print $1}')"
 tar -xzf "$TMP/app.tar.gz" -C "$TMP"
 SRC="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -n1)"
 [ -n "$SRC" ] || { err "Tarball-Layout unerwartet."; exit 1; }
@@ -487,7 +518,7 @@ run_update(){
     warn "DNS im CT defekt – Fallback-Nameserver schreiben ..."
     pct exec "$found" -- bash -c 'printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf' || true
   fi
-  inner="$(mktemp)"; chmod +x "$inner"
+  inner="$(mktemp)"; chmod +x "$inner"; INNER_TMP="$inner"
   write_inner_script "$inner"
   pct push "$found" "$inner" /root/haushaltsbuch-inner.sh
   pct exec "$found" -- env PORT="$WEB_PORT" APP_PORT="$APP_PORT" APP_DIR="$APP_DIR" \
@@ -622,9 +653,11 @@ EOF
     --start 1
   )
   [ -n "$NAMESERVER" ] && create_opts+=(--nameserver "$NAMESERVER")
-  [ -n "$CT_PASSWORD" ] && create_opts+=(--password "$CT_PASSWORD")
+  # Root-Passwort wird bewusst NICHT als --password an pct create gegeben
+  # (waere kurz in /proc/<pid>/cmdline sichtbar), sondern unten per chpasswd.
   info "Erstelle Container $FORCE_ID ..."
   pct create "$FORCE_ID" "$template" "${create_opts[@]}"
+  CREATED_CT_ID="$FORCE_ID"
 
   # pct create --start meldet Erfolg auch bei Spawn-Fehler -> aktiv verifizieren
   local i st=""
@@ -635,6 +668,13 @@ EOF
   done
   [ "$st" = "running" ] || die "Container $FORCE_ID laeuft nicht (Status: ${st:-unbekannt}). Diagnose: pct start $FORCE_ID; journalctl -u pve-container@$FORCE_ID. Loeschen: dieses Skript mit --uninstall --id $FORCE_ID"
   ok "Container $FORCE_ID laeuft."
+
+  if [ -n "$CT_PASSWORD" ]; then
+    printf 'root:%s\n' "$CT_PASSWORD" | pct exec "$FORCE_ID" -- chpasswd \
+      || die "CT-root-Passwort konnte nicht gesetzt werden (pct exec/chpasswd). Manuell nachholen: pct enter $FORCE_ID && passwd"
+    CT_PASSWORD=""; ROOT_PW_SET=1
+    ok "CT-root-Passwort gesetzt (per chpasswd, kein CLI-Argument)."
+  fi
 
   for i in $(seq 1 90); do
     ip="$(ct_ip "$FORCE_ID")"
@@ -649,7 +689,7 @@ EOF
     pct exec "$FORCE_ID" -- bash -c 'printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf' || true
   fi
 
-  inner="$(mktemp)"; chmod +x "$inner"
+  inner="$(mktemp)"; chmod +x "$inner"; INNER_TMP="$inner"
   write_inner_script "$inner"
   pct push "$FORCE_ID" "$inner" /root/haushaltsbuch-inner.sh
   pct exec "$FORCE_ID" -- env PORT="$WEB_PORT" APP_PORT="$APP_PORT" APP_DIR="$APP_DIR" \
@@ -657,14 +697,17 @@ EOF
   rm -f "$inner"
 
   header "Verifikation"
-  verify_ct "$FORCE_ID" "$ip"
+  # Ergebnis einsammeln statt unter set -e abzubrechen: Die Zusammenfassung
+  # (URL/IP) braucht der Nutzer gerade dann, wenn die Verifikation fehlschlaegt.
+  local verify_rc=0
+  verify_ct "$FORCE_ID" "$ip" || verify_rc=$?
 
   header "Fertig – $APP_NAME"
   cat <<EOF
   ${C_BOLD}Web-UI${C_RESET}        http://$ip:$WEB_PORT
   ${C_BOLD}API-Doku (FastAPI)${C_RESET} http://$ip:$WEB_PORT/docs
   ${C_BOLD}Container${C_RESET}     $FORCE_ID ($CT_HOSTNAME), $([ "$UNPRIVILEGED" = 1 ] && echo unprivileged || echo PRIVILEGED), Ref $ref
-  ${C_BOLD}Root-Passwort${C_RESET} $([ -n "$CT_PASSWORD" ] && echo "gesetzt (Wert wird nicht angezeigt)" || echo "keines gesetzt – Zugriff via 'pct enter $FORCE_ID' / Proxmox-Konsole")
+  ${C_BOLD}Root-Passwort${C_RESET} $([ "$ROOT_PW_SET" = 1 ] && echo "gesetzt (Wert wird nicht angezeigt)" || echo "keines gesetzt – Zugriff via 'pct enter $FORCE_ID' / Proxmox-Konsole")
   ${C_BOLD}App-Passwort${C_RESET}  KEINES – die App hat keine Authentifizierung. Nur im LAN/VLAN nutzen!
   ${C_BOLD}Ports${C_RESET}         $WEB_PORT (nginx, oeffentlich im LAN) -> $APP_PORT nur 127.0.0.1 im CT
   ${C_BOLD}Daten${C_RESET}         $APP_DIR/data/haushaltsbuch.db (SQLite, WAL) – Backups: $APP_DIR/data/backups/
@@ -675,6 +718,10 @@ EOF
   ${C_BOLD}Status${C_RESET}        bash haushaltsbuch-lxc-installer.sh --status
   ${C_BOLD}Deinstallieren${C_RESET} bash haushaltsbuch-lxc-installer.sh --uninstall
 EOF
+  if [ "$verify_rc" -ne 0 ]; then
+    warn "Mindestens eine Verifikation ist fehlgeschlagen (s. o.) – der CT laeuft, das Setup ist aber nicht verifiziert. Resume: bash $0 --update --id $FORCE_ID"
+    exit "$verify_rc"
+  fi
   warn "Erster Start: Verwaltung -> System -> Demo-Daten laden, oder Bank-CSV unter Import & Export hochladen."
 }
 
